@@ -1,45 +1,88 @@
-Here is a clean, concise, ready-to-paste `README.md` for **`surge-rag`**:
-
-```markdown
 # surge-rag
 
-**Spike-resilient async hybrid RAG orchestrator** built for latency-sensitive agentic workflows during acute traffic and data surges.
+**Spike-resilient async hybrid RAG orchestrator** built for low-latency retrieval in financial and agentic workflows during acute market surges.
 
-`surge-rag` decouples volatile real-time data from heavy historical vector indexes, enforces strict p99 latency budgets, and automatically degrades retrieval depth rather than stalling your agent loop.
+To survive extreme market surges without starving the agentic retrieval loop, `surge-rag` decouples ingestion from query execution and isolates volatile real-time data from massive historical archives—enforcing strict per-tier and end-to-end latency budgets while degrading retrieval depth with anti-flapping guardrails.
 
 ---
 
-## Why `surge-rag`?
+## Architecture Overview
 
-During market shocks or sudden traffic spikes, standard vector-only RAG pipelines suffer from index write contention, p99 latency spikes, and cascading agent timeouts. `surge-rag` addresses this with three mechanisms:
+```text
+                    [ Real-Time Market & News Firehose ]
+                                     │
+                                     ▼
+                       ┌───────────────────────────┐
+                       │   Durable Message Bus     │ (Kafka / Redpanda)
+                       │ (Partitioned by Ticker)   │
+                       └─────────────┬─────────────┘
+                    ┌────────────────┴────────────────┐
+                    ▼ (Fast Path)                     ▼ (Async Batch Path)
+     ┌─────────────────────────────┐   ┌─────────────────────────────┐
+     │         HOT TIER            │   │       COLD / WARM TIER      │
+     │  In-Memory Lexical + Meta   │   │  Disk/NVMe Vector + Lexical │
+     │  (Last 15–60 mins of data)  │   │  (Historical Filings/News)  │
+     │  - Zero heavy ANN rebuilds  │   │  - Quantized HNSW + BM25    │
+     │  - Exact ticker/time index  │   │  - Micro-batched ingestion  │
+     └──────────────┬──────────────┘   └──────────────┬──────────────┘
+                    │                                 │
+                    └────────────────┬────────────────┘
+                                     ▼
+                    ┌─────────────────────────────────┐
+                    │    Adaptive Query Orchestrator  │
+                    │  - Latency Budgets & Timeouts   │
+                    │  - Hysteresis & Cooldown State  │
+                    └────────────────┬────────────────┘
+                                     ▼
+                       [ Agentic Reasoning Loop ]
 
-* **Hot / Cold Tier Separation:** Queries an in-memory lexical/metadata hot store (recent minutes) in parallel with a quantized historical hybrid store (BM25 + dense vectors fused via Reciprocal Rank Fusion).
-* **Adaptive Degradation Ladder:** Monitors rolling p99 latency and dynamically steps down retrieval fidelity (`LEVEL_0_NORMAL` → `LEVEL_3_SEVERE_SURGE`)—shedding cross-encoder reranking, narrowing `efSearch`, or circuit-breaking cold vector search under overload.
-* **Surge Collapse Caching:** Deduplicates bursty, identical queries via a short-TTL cache keyed by query, filters, and current degradation state.
+```
+
+---
+
+## Core Design Principles
+
+* **Decoupled Ingestion & Storage Tiers:** Message volume can jump 10x–50x during market shocks. Buffering events via a ticker-partitioned log (e.g., Kafka/Redpanda) with micro-batched embeddings avoids synchronous HNSW write contention. Real-time data (last 15–60 minutes) stays in a fast lexical/metadata **Hot Tier**, while historical filings and news live in a quantized **Cold/Warm Tier** (BM25 + SQ8/PQ vectors) with metadata pre-filtering (`tickers`, `doc_types`, `window_minutes`).
+* **Concurrent Fan-Out & Conditional Reranking:** `AdaptiveHybridOrchestrator` fans out hot lexical and cold hybrid searches concurrently under independent timeouts, fuses rankings via Reciprocal Rank Fusion (`RRF`), and runs optional cross-encoder reranking only when enabled, within budget, and not shed by degradation level.
+* **Anti-Flapping Hysteresis & Cooldown:** Escalates immediately when rolling `p99` latency (`LatencyTracker`) crosses a threshold, but requires both a drop below the hysteresis margin (`hysteresis_ms`, default `15.0ms`) and a cooldown window (`recovery_cooldown_seconds`, default `10.0s`) before recovering—stepping up at most one level per cooldown interval.
+* **Surge Collapse Cache & Staleness Metadata:** Collapses bursty queries via an in-memory TTL cache (`ShortTTLCache`) keyed by normalized query, `RetrievalFilters`, `final_top_k`, and `DegradationLevel`, and tags each `RetrievalChunk` with `source_tier` and `degradation_level` so downstream agents know whether historical vector context was included or circuit-broken.
 
 ---
 
 ## Degradation Policy
 
-| Level | Trigger (`p99`) | Behavior | Trade-off |
-| :--- | :--- | :--- | :--- |
-| **`LEVEL_0_NORMAL`** | `< 60ms` | Hot lexical + Cold hybrid (`efSearch=128`) + Cross-encoder rerank | Maximum semantic & lexical precision |
-| **`LEVEL_1_ELEVATED`** | `60–100ms` | Skip cross-encoder rerank; use RRF scores directly | Saves 30–60ms compute; minor rank shift |
-| **`LEVEL_2_HIGH_SPIKE`** | `100–150ms` | Narrow `efSearch=32`, tighten `top_k`, enforce `40ms` cold timeout | Lower historical recall; zero timeouts |
-| **`LEVEL_3_SEVERE_SURGE`** | `> 150ms` | Circuit-break cold vector search; serve Hot Tier + cache only | Historical archive paused; live context stays online |
+| Level | Escalation `p99` | Recovery Gate (`p99` + Cooldown) | Behavior | Trade-Off |
+| --- | --- | --- | --- | --- |
+| **`LEVEL_0_NORMAL`** | `<= 60ms` | Recovered from `LEVEL_1` | Hot lexical + Cold hybrid (`efSearch=128`) + optional cross-encoder rerank | Full semantic and lexical precision |
+| **`LEVEL_1_ELEVATED`** | `> 60ms` | `<= 45ms` after cooldown | Skip cross-encoder rerank; return RRF-ranked chunks directly | Saves reranker latency; minor rank shift |
+| **`LEVEL_2_HIGH_SPIKE`** | `> 100ms` | `<= 85ms` after cooldown | Narrow `efSearch=32`, cap `top_k`, enforce `40ms` cold timeout | Lower historical recall; avoids cold timeouts |
+| **`LEVEL_3_SEVERE_SURGE`** | `> 150ms` | `<= 135ms` after cooldown | Circuit-break cold vector store; serve Hot Tier + short-TTL cache only | Historical deep search paused; live tier active |
 
 ---
 
 ## Quickstart
 
-### 1. Implement Storage Adapters
+### 1. Install & Run Checks
 
-Implement the `HotTierStore` and `ColdTierStore` protocols (and optionally `CrossEncoderReranker`) for your backends:
+```bash
+cd ~/surge_hybrid_rag
+pip install --no-build-isolation -e ".[dev]"
+ruff check .
+ruff format --check .
+pytest -v
+python -m build
+
+```
+
+### 2. Implement Protocols & Run Retrieval
+
+Implement `HotTierStore` and `ColdTierStore` (and optionally `CrossEncoderReranker`):
 
 ```python
-from surge_rag import (
+import asyncio
+
+from orchestrator import (
     AdaptiveHybridOrchestrator,
-    DegradationLevel,
     RetrievalChunk,
     RetrievalFilters,
 )
@@ -49,7 +92,7 @@ class MyHotStore:
     async def search_lexical(
         self, query: str, filters: RetrievalFilters, top_k: int
     ) -> list[RetrievalChunk]:
-        # Query your in-memory / low-latency recent index
+        # Query your low-latency lexical/metadata hot store (e.g., last 15-60 mins)
         ...
 
 
@@ -57,23 +100,19 @@ class MyColdStore:
     async def search_hybrid(
         self, query: str, filters: RetrievalFilters, top_k: int, ef_search: int
     ) -> list[RetrievalChunk]:
-        # Query your historical vector + BM25 store with metadata pre-filtering
+        # Query your historical hybrid/vector store with metadata filters & ef_search
         ...
 
-```
-
-### 2. Run Adaptive Retrieval
-
-```python
-import asyncio
 
 async def main() -> None:
     orchestrator = AdaptiveHybridOrchestrator(
         hot_store=MyHotStore(),
         cold_store=MyColdStore(),
-        reranker=None,           # Optional CrossEncoderReranker
-        total_budget_ms=120.0,   # Hard end-to-end retrieval budget
-        cache_ttl_seconds=15.0,  # Short-TTL burst deduplication
+        reranker=None,
+        total_budget_ms=120.0,
+        cache_ttl_seconds=15.0,
+        recovery_cooldown_seconds=10.0,
+        hysteresis_ms=15.0,
     )
 
     filters = RetrievalFilters(
@@ -89,11 +128,19 @@ async def main() -> None:
         needs_rerank=True,
     )
 
-    print(f"Level: {response.degradation_level.name} | Latency: {response.latency_ms}ms")
+    print(
+        f"Level: {response.degradation_level.name} | "
+        f"Latency: {response.latency_ms}ms | "
+        f"Warnings: {response.warnings}"
+    )
     for chunk in response.chunks:
-        print(f"[{chunk.source_tier}] {chunk.text}")
+        print(
+            f"[{chunk.source_tier} | {chunk.degradation_level.name}] {chunk.text}"
+        )
 
-asyncio.run(main())
+
+if __name__ == "__main__":
+    asyncio.run(main())
 
 ```
 
@@ -102,16 +149,15 @@ asyncio.run(main())
 ## Project Structure
 
 ```text
-surge-rag/
-├── src/
-│   └── surge_rag/
-│       ├── __init__.py
-│       ├── orchestrator.py   # AdaptiveHybridOrchestrator, LatencyTracker, RRF
-│       ├── models.py         # RetrievalFilters, RetrievalChunk, DegradationLevel
-│       └── protocols.py      # HotTierStore, ColdTierStore, CrossEncoderReranker
+surge_hybrid_rag/
+├── .github/
+│   └── workflows/
+│       └── ci_cd.yaml          # Ruff lint/format, pytest matrix (3.10-3.12), and build
 ├── tests/
-│   └── test_orchestrator.py
-├── pyproject.toml
+│   └── test_orchestrator.py    # Async tests for degradation, timeouts, RRF, TTL cache & hysteresis
+├── .gitignore
+├── orchestrator.py             # AdaptiveHybridOrchestrator, LatencyTracker, ShortTTLCache, RRF
+├── pyproject.toml              # Setuptools packaging, pytest-asyncio, and Ruff configuration
 └── README.md
 
 ```
@@ -122,11 +168,3 @@ surge-rag/
 
 MIT
 
-```
-
-<ElicitationsGroup message="To finish setting up the repository:">
-  <Elicitation label="Generate pyproject.toml and package files" query="Create the pyproject.toml and __init__.py files to package surge-rag cleanly for Python 3.11+."/>
-  <Elicitation label="Write async pytest suite for surge-rag" query="Write a pytest-asyncio test suite for surge-rag covering normal retrieval, cold timeouts, Level 3 circuit breaking, and TTL caching."/>
-</ElicitationsGroup>
-
-```

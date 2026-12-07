@@ -1,12 +1,12 @@
 import asyncio
 from unittest.mock import patch
-from orchestrator import LatencyTracker
 
 import pytest
 
 from orchestrator import (
     AdaptiveHybridOrchestrator,
     DegradationLevel,
+    LatencyTracker,
     RetrievalChunk,
     RetrievalFilters,
     reciprocal_rank_fusion,
@@ -92,6 +92,13 @@ async def seed_p99(orchestrator: AdaptiveHybridOrchestrator, p99_ms: float) -> N
         await orchestrator._latency_tracker.record(p99_ms)
 
 
+async def replace_p99(orchestrator: AdaptiveHybridOrchestrator, p99_ms: float) -> None:
+    """Replaces rolling latency samples so p99_ms() reflects the new reading."""
+    orchestrator._latency_tracker = LatencyTracker()
+    for _ in range(100):
+        await orchestrator._latency_tracker.record(p99_ms)
+
+
 # --- 1. Degradation Levels LEVEL_0 through LEVEL_3 ---
 
 
@@ -140,7 +147,6 @@ async def test_degradation_levels_from_level_0_to_level_3(
 
 async def test_cold_tier_timeout_returns_hot_chunks_with_warning() -> None:
     hot = FakeHotStore(delay_s=0.005, chunks=[make_chunk("hot-only", "hot_lexical", 0.9)])
-    # LEVEL_2_HIGH_SPIKE sets cold_timeout_s = 0.040s; sleep 0.15s to force timeout
     cold = FakeColdStore(delay_s=0.150, chunks=[make_chunk("cold-slow", "cold_hybrid", 0.8)])
     orch = AdaptiveHybridOrchestrator(hot_store=hot, cold_store=cold, total_budget_ms=150.0)
     await seed_p99(orch, 120.0)
@@ -153,7 +159,6 @@ async def test_cold_tier_timeout_returns_hot_chunks_with_warning() -> None:
 
 
 async def test_hot_tier_timeout_returns_cold_chunks_with_warning() -> None:
-    # Hot timeout is min(0.045, total_budget_s * 0.5) -> 0.045s here
     hot = FakeHotStore(delay_s=0.120, chunks=[make_chunk("hot-slow", "hot_lexical", 0.9)])
     cold = FakeColdStore(delay_s=0.010, chunks=[make_chunk("cold-fast", "cold_hybrid", 0.8)])
     orch = AdaptiveHybridOrchestrator(hot_store=hot, cold_store=cold, total_budget_ms=200.0)
@@ -167,7 +172,6 @@ async def test_hot_tier_timeout_returns_cold_chunks_with_warning() -> None:
 async def test_reranker_timeout_falls_back_to_rrf_chunks() -> None:
     hot = FakeHotStore(delay_s=0.002, chunks=[make_chunk("c1", "hot_lexical", 0.9)])
     cold = FakeColdStore(delay_s=0.002, chunks=[make_chunk("c2", "cold_hybrid", 0.8)])
-    # total_budget_ms=70 -> remaining_s is ~0.066s, rerank timeout is remaining_s * 0.8 (~0.052s)
     reranker = FakeReranker(delay_s=0.120)
     orch = AdaptiveHybridOrchestrator(
         hot_store=hot,
@@ -176,7 +180,9 @@ async def test_reranker_timeout_falls_back_to_rrf_chunks() -> None:
         total_budget_ms=70.0,
     )
 
-    resp = await orch.retrieve("NVDA filing", RetrievalFilters(tickers=("NVDA",)), needs_rerank=True)
+    resp = await orch.retrieve(
+        "NVDA filing", RetrievalFilters(tickers=("NVDA",)), needs_rerank=True
+    )
 
     assert reranker.calls == 1
     assert len(resp.chunks) == 2
@@ -236,11 +242,7 @@ async def test_short_ttl_cache_hits_then_expires() -> None:
         assert third.chunks[0].source_tier == "hot_lexical"
 
 
-async def replace_p99(orchestrator: AdaptiveHybridOrchestrator, p99_ms: float) -> None:
-    """Replaces rolling latency samples so p99_ms() reflects the new reading."""
-    orchestrator._latency_tracker = LatencyTracker()
-    for _ in range(100):
-        await orchestrator._latency_tracker.record(p99_ms)
+# --- 5. Recovery Hysteresis, Cooldown, and Single-Step Recovery ---
 
 
 async def test_hysteresis_threshold_blocks_recovery_until_below_band() -> None:
@@ -250,20 +252,17 @@ async def test_hysteresis_threshold_blocks_recovery_until_below_band() -> None:
         cold_store=FakeColdStore(delay_s=0.001),
         total_budget_ms=200.0,
         recovery_cooldown_seconds=10.0,
-        hysteresis_ms=15.0,  # Escalate > 150ms; must drop <= 135ms to recover from L3
+        hysteresis_ms=15.0,
     )
 
     with patch("orchestrator.time.monotonic", side_effect=clock):
-        # Trip into LEVEL_3 at t=2000.0
         await replace_p99(orch, 180.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_3_SEVERE_SURGE
 
-        # Advance past cooldown, but p99=142ms is still inside the 135..150ms hysteresis band
         clock.advance(15.0)
         await replace_p99(orch, 142.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_3_SEVERE_SURGE
 
-        # Drop below 135ms threshold (130ms) after cooldown -> steps down to LEVEL_2
         clock.advance(11.0)
         await replace_p99(orch, 130.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_2_HIGH_SPIKE
@@ -280,16 +279,13 @@ async def test_recovery_cooldown_holds_level_until_elapsed() -> None:
     )
 
     with patch("orchestrator.time.monotonic", side_effect=clock):
-        # Escalate to LEVEL_3 at t=3000.0
         await replace_p99(orch, 190.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_3_SEVERE_SURGE
 
-        # Latency improves to 20ms at t=3005.0 (only 5s elapsed < 10s cooldown) -> still LEVEL_3
         clock.advance(5.0)
         await replace_p99(orch, 20.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_3_SEVERE_SURGE
 
-        # At t=3010.0 (10s elapsed >= 10s cooldown) -> recovers one step to LEVEL_2
         clock.advance(5.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_2_HIGH_SPIKE
 
@@ -305,18 +301,16 @@ async def test_single_step_recovery_across_cooldown_windows() -> None:
     )
 
     with patch("orchestrator.time.monotonic", side_effect=clock):
-        # Enter LEVEL_3 at t=4000.0
         await replace_p99(orch, 185.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_3_SEVERE_SURGE
 
-        # Even with very low latency (10ms), each cooldown window steps up by only 1 level
         await replace_p99(orch, 10.0)
 
-        clock.advance(10.0)  # t=4010.0 -> LEVEL_2
+        clock.advance(10.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_2_HIGH_SPIKE
 
-        clock.advance(10.0)  # t=4020.0 -> LEVEL_1
+        clock.advance(10.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_1_ELEVATED
 
-        clock.advance(10.0)  # t=4030.0 -> LEVEL_0
+        clock.advance(10.0)
         assert await orch.current_degradation_level() == DegradationLevel.LEVEL_0_NORMAL

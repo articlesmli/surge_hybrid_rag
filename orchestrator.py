@@ -7,9 +7,9 @@ from typing import Protocol
 
 
 class DegradationLevel(IntEnum):
-    LEVEL_0_NORMAL = 0        # Full hybrid + cross-encoder rerank
-    LEVEL_1_ELEVATED = 1      # Skip cross-encoder rerank; use RRF scores
-    LEVEL_2_HIGH_SPIKE = 2    # Narrow efSearch/top_k + tight cold timeout
+    LEVEL_0_NORMAL = 0  # Full hybrid + cross-encoder rerank
+    LEVEL_1_ELEVATED = 1  # Skip cross-encoder rerank; use RRF scores
+    LEVEL_2_HIGH_SPIKE = 2  # Narrow efSearch/top_k + tight cold timeout
     LEVEL_3_SEVERE_SURGE = 3  # Circuit-break cold vector; hot + cached only
 
 
@@ -25,7 +25,7 @@ class RetrievalChunk:
     chunk_id: str
     text: str
     score: float
-    source_tier: str          # "hot_lexical", "cold_hybrid", "cache"
+    source_tier: str  # "hot_lexical", "cold_hybrid", "cache"
     degradation_level: DegradationLevel
     metadata: dict[str, str | int | float] = field(default_factory=dict)
 
@@ -149,7 +149,6 @@ def reciprocal_rank_fusion(
 class AdaptiveHybridOrchestrator:
     """Coordinates hot/cold tier fan-out, timeouts, caching, and load shedding."""
 
-    # Escalation thresholds (p99 in ms) when stepping into higher degradation
     _ESCALATE_L1_MS = 60.0
     _ESCALATE_L2_MS = 100.0
     _ESCALATE_L3_MS = 150.0
@@ -179,7 +178,6 @@ class AdaptiveHybridOrchestrator:
 
     def _target_level_for_p99(self, p99: float) -> DegradationLevel:
         """Maps p99 latency to a level using hysteresis when recovering downward."""
-        # Step-down (recovery) thresholds include a hysteresis margin below escalation limits
         recover_from_l3_max_ms = self._ESCALATE_L3_MS - self._hysteresis_ms
         recover_from_l2_max_ms = self._ESCALATE_L2_MS - self._hysteresis_ms
         recover_from_l1_max_ms = self._ESCALATE_L1_MS - self._hysteresis_ms
@@ -211,7 +209,6 @@ class AdaptiveHybridOrchestrator:
                 return DegradationLevel.LEVEL_0_NORMAL
             return DegradationLevel.LEVEL_1_ELEVATED
 
-        # LEVEL_0_NORMAL
         if p99 > self._ESCALATE_L3_MS:
             return DegradationLevel.LEVEL_3_SEVERE_SURGE
         if p99 > self._ESCALATE_L2_MS:
@@ -227,13 +224,11 @@ class AdaptiveHybridOrchestrator:
         async with self._state_lock:
             candidate = self._target_level_for_p99(p99)
 
-            # Escalating (higher enum value = more degraded) happens immediately
             if candidate > self._level:
                 self._level = candidate
                 self._last_level_change_at = now
                 return self._level
 
-            # Recovering (lower enum value) requires cooldown since last transition
             if candidate < self._level:
                 elapsed = (
                     float("inf")
@@ -241,7 +236,6 @@ class AdaptiveHybridOrchestrator:
                     else now - self._last_level_change_at
                 )
                 if elapsed >= self._recovery_cooldown_s:
-                    # Step up by at most one level at a time for gradual recovery
                     next_step = DegradationLevel(self._level - 1)
                     self._level = min(next_step, candidate) if candidate < next_step else next_step
                     self._last_level_change_at = now
@@ -325,7 +319,9 @@ class AdaptiveHybridOrchestrator:
             try:
                 cold_chunks = await cold_task
             except (asyncio.TimeoutError, TimeoutError):
-                warnings.append(f"Cold tier hybrid search timed out after {cold_timeout_s * 1000:.0f}ms")
+                warnings.append(
+                    f"Cold tier hybrid search timed out after {cold_timeout_s * 1000:.0f}ms"
+                )
             except Exception as exc:
                 warnings.append(f"Cold tier error: {type(exc).__name__}")
 
@@ -387,5 +383,4 @@ class AdaptiveHybridOrchestrator:
             return final_top_k * 3, final_top_k * 3, 96, 0.065, False
         if level == DegradationLevel.LEVEL_2_HIGH_SPIKE:
             return final_top_k * 2, max(final_top_k, 6), 32, 0.040, False
-        # LEVEL_3_SEVERE_SURGE: cold tier is skipped entirely
         return final_top_k * 3, 0, 16, 0.0, False
