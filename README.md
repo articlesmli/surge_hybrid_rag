@@ -134,14 +134,11 @@ async def main() -> None:
         f"Warnings: {response.warnings}"
     )
     for chunk in response.chunks:
-        print(
-            f"[{chunk.source_tier} | {chunk.degradation_level.name}] {chunk.text}"
-        )
+        print(f"[{chunk.source_tier} | {chunk.degradation_level.name}] {chunk.text}")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
 ```
 
 ---
