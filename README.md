@@ -2,7 +2,7 @@
 
 **Spike-resilient async hybrid RAG orchestrator** built for low-latency retrieval in financial and agentic workflows during acute market surges.
 
-To survive extreme market surges without starving the agentic retrieval loop, `surge-rag` decouples ingestion from query execution and isolates volatile real-time data from massive historical archives—enforcing strict per-tier and end-to-end latency budgets while degrading retrieval depth with anti-flapping guardrails.
+To survive extreme market surges without starving the agentic retrieval loop, `surge-rag` decouples ingestion from query execution and isolates volatile real-time data from massive historical archives, enforcing strict per-tier and end-to-end latency budgets while degrading retrieval depth with anti-flapping guardrails.
 
 ---
 
